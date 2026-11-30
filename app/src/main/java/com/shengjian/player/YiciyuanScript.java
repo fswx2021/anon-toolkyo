@@ -20,6 +20,7 @@ import org.mozilla.javascript.Undefined;
 import org.mozilla.javascript.json.JsonParser;
 
 import java.io.IOException;
+import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
@@ -28,6 +29,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -72,37 +74,50 @@ final class YiciyuanScript {
     }
 
     static Object evaluate(String rule, Object input, String baseUrl) throws IOException {
-        return evaluate(rule, input, baseUrl, null, 0, null, null, null, null);
+        return evaluate(rule, input, baseUrl, null, 0, null, null, null, null, null);
     }
 
     static Object evaluateUrl(String rule, String input, String baseUrl, String key, int page,
                               LegadoScope source) throws IOException {
-        return evaluate(matches(rule) ? rule : "@js:" + rule, input, baseUrl, key, page, source, null, null, null);
+        return evaluate(matches(rule) ? rule : "@js:" + rule, input, baseUrl, key, page, source, null, null, null, null);
     }
 
     static Object evaluateLegado(String rule, Object input, String baseUrl, LegadoScope source,
                                  FieldLookup lookup) throws IOException {
-        return evaluate(rule, input, baseUrl, null, 0, source, null, lookup, null);
+        return evaluateLegado(rule, input, baseUrl, source, lookup, null);
+    }
+
+    static Object evaluateLegado(String rule, Object input, String baseUrl, LegadoScope source,
+                                 FieldLookup lookup, PageAccess page) throws IOException {
+        return evaluate(rule, input, baseUrl, null, 0, source, null, lookup, page, null);
     }
 
     static Object evaluateYiciyuan(String rule, Object input, String baseUrl, MangaVariables variables) throws IOException {
-        return evaluate(rule, input, baseUrl, null, 0, null, variables, null, null);
+        return evaluateYiciyuan(rule, input, baseUrl, variables, null);
+    }
+
+    static Object evaluateYiciyuan(String rule, Object input, String baseUrl, MangaVariables variables,
+                                   PageAccess page) throws IOException {
+        return evaluate(rule, input, baseUrl, null, 0, null, variables, null, page, null);
     }
 
     static Object evaluateYiciyuanUrl(String rule, String baseUrl, String searchKey, int searchPage) throws IOException {
-        return evaluate(rule, "", baseUrl, searchKey, searchPage, null, null, null, null);
+        return evaluate(rule, "", baseUrl, searchKey, searchPage, null, null, null, null, null);
     }
+
+    record PageAccess(String raw, LocalSelection selection) {}
 
     record PpcatContext(ReaderSources.Source source, String requestBody, Map<String, String> requestHeaders,
                         String responseBody) {}
 
     static Object evaluatePpcat(String rule, Object input, String baseUrl, String key, int page, PpcatContext request)
             throws IOException {
-        return evaluate(matches(rule) ? rule : "@js:" + rule, input, baseUrl, key, page, null, null, null, request);
+        return evaluate(matches(rule) ? rule : "@js:" + rule, input, baseUrl, key, page, null, null, null, null, request);
     }
 
     private static Object evaluate(String rule, Object input, String baseUrl, String key, int page,
-                                   LegadoScope state, MangaVariables variables, FieldLookup lookup, PpcatContext ppcat)
+                                   LegadoScope state, MangaVariables variables, FieldLookup lookup,
+                                   PageAccess access, PpcatContext ppcat)
             throws IOException {
         String trimmed = rule.trim();
         String lower = trimmed.toLowerCase(Locale.ROOT);
@@ -146,13 +161,16 @@ final class YiciyuanScript {
                     }
                 }
                 ScriptableObject.putProperty(scope, "result", result);
+                if (access != null && access.raw().length() <= MAX_INPUT) {
+                    ScriptableObject.putProperty(scope, "src", access.raw());
+                }
                 installDom(context, scope, baseUrl);
                 if (ppcat != null) {
                     installPpcat(context, scope, ppcat);
                 } else if (variables != null) {
-                    installYiciyuanVariables(context, scope, variables);
+                    installYiciyuanVariables(context, scope, variables, baseUrl, access);
                 } else if (state != null) {
-                    installLegado(context, scope, state, baseUrl, lookup);
+                    installLegado(context, scope, state, baseUrl, lookup, access);
                     if (!library.isEmpty()) {
                         Script shared;
                         try {
@@ -215,7 +233,8 @@ final class YiciyuanScript {
         return new ScriptIo(failure);
     }
 
-    private static void installYiciyuanVariables(Context context, ScriptableObject scope, MangaVariables variables) {
+    private static void installYiciyuanVariables(Context context, ScriptableObject scope, MangaVariables variables,
+                                                 String baseUrl, PageAccess access) {
         Scriptable java = context.newObject(scope);
         function(scope, java, "get", args -> {
             if (args.length != 1) throw new IOException("图源脚本的变量读取需要一个名称");
@@ -225,6 +244,8 @@ final class YiciyuanScript {
             if (args.length != 2) throw new IOException("图源脚本的变量写入需要名称和值");
             return variables.put(argument(args, 0), argument(args, 1));
         });
+        function(scope, java, "atob", args -> atob(argument(args, 0)));
+        if (access != null) installPageTools(context, scope, java, baseUrl, access);
         ScriptableObject.putProperty(scope, "java", java);
     }
 
@@ -323,7 +344,7 @@ final class YiciyuanScript {
     }
 
     private static void installLegado(Context context, ScriptableObject scope, LegadoScope state, String base,
-                                      FieldLookup lookup) {
+                                      FieldLookup lookup, PageAccess access) {
         Scriptable source = context.newObject(scope);
         ScriptableObject.putProperty(source, "key", state.source.url);
         ScriptableObject.putProperty(source, "bookSourceName", state.source.name);
@@ -357,7 +378,8 @@ final class YiciyuanScript {
             return responseView(context, scope, response, false);
         });
         function(scope, java, "put", args -> state.put(argument(args, 0), argument(args, 1)));
-        if (lookup != null) function(scope, java, "getString", args -> lookup.read(argument(args, 0)));
+        if (access != null) installPageTools(context, scope, java, base, access);
+        else if (lookup != null) function(scope, java, "getString", args -> lookup.read(argument(args, 0)));
         function(scope, java, "ajax", args -> {
             Object address = args.length == 0 ? "" : args[0];
             if (address instanceof NativeArray) address = ScriptableObject.getProperty((NativeArray) address, 0);
@@ -419,6 +441,143 @@ final class YiciyuanScript {
             return Undefined.instance;
         });
         ScriptableObject.putProperty(scope, "cookie", cookie);
+    }
+
+    private static void installPageTools(Context context, ScriptableObject scope, Scriptable java, String baseUrl,
+                                         PageAccess access) {
+        // The replacement document belongs to this evaluation alone.
+        String[] override = {null};
+        function(scope, java, "setContent", args -> {
+            if (args.length != 1 || !(args[0] instanceof CharSequence)) {
+                throw new IOException("来源脚本需要提供 HTML 或 JSON 文本");
+            }
+            override[0] = boundedInput(argument(args, 0));
+            return Undefined.instance;
+        });
+        function(scope, java, "getString", args -> {
+            String rule = selectionRule(args, 2);
+            if (rule.isEmpty()) return "";
+            for (Object item : access.selection().read(rule, override[0], false)) {
+                if (item == null || item == JSONObject.NULL) continue;
+                String value = boundedInput(item instanceof Element ? ((Element) item).text() : item.toString()).trim();
+                if (value.isEmpty()) continue;
+                return args.length > 1 && Boolean.TRUE.equals(args[1]) ? pageLink(baseUrl, value) : value;
+            }
+            return "";
+        });
+        function(scope, java, "getElements", args -> {
+            String rule = selectionRule(args, 1);
+            List<Object> nodes = rule.isEmpty() ? List.of() : access.selection().read(rule, override[0], true);
+            return selectedValues(context, scope, nodes);
+        });
+        function(scope, java, "t2s", args -> simplifyChinese(boundedInput(argument(args, 0))));
+        function(scope, java, "readNuxt", args -> {
+            if (args.length != 0) throw new IOException("页面目录数据从当前响应读取");
+            return readNuxt(context, access.raw());
+        });
+    }
+
+    private static String readNuxt(Context context, String html) {
+        Limits limits = limits(context);
+        limits.domCall();
+        for (Element script : Jsoup.parse(boundedInput(html)).select("script:not([src])")) {
+            String assignment = script.data().stripLeading();
+            if (!(assignment.startsWith("window.__NUXT__=") || assignment.startsWith("window.__NUXT__ =")
+                    || assignment.startsWith("__NUXT__=") || assignment.startsWith("__NUXT__ ="))) continue;
+            // Nuxt serializes shared values in an inline expression. Read it in a separate scope without source APIs.
+            ScriptableObject isolated = context.initSafeStandardObjects();
+            ScriptableObject.putProperty(isolated, "window", isolated);
+            context.evaluateString(isolated, assignment, "页面目录数据", 1, null);
+            Object value = unwrap(ScriptableObject.getProperty(isolated, "__NUXT__"), limits, 0);
+            return value instanceof JSONObject || value instanceof JSONArray ? boundedInput(value.toString()) : "";
+        }
+        return "";
+    }
+
+    private static String selectionRule(Object[] args, int limit) throws IOException {
+        if (args.length == 0 || args.length > limit || !(args[0] instanceof CharSequence)) {
+            throw new IOException("来源脚本需要提供一条静态提取规则");
+        }
+        String value = argument(args, 0).trim();
+        if (value.length() > 4096) throw new LimitReached();
+        return value;
+    }
+
+    private static String pageLink(String base, String value) {
+        try {
+            URI resolved = URI.create(base).resolve(value.replace(" ", "%20"));
+            String scheme = resolved.getScheme();
+            return resolved.getHost() != null && resolved.getRawUserInfo() == null
+                    && ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
+                    ? resolved.toASCIIString() : "";
+        } catch (IllegalArgumentException invalid) {
+            return "";
+        }
+    }
+
+    private static NativeArray selectedValues(Context context, ScriptableObject scope, List<Object> nodes) {
+        if (nodes.size() > MAX_ELEMENTS) throw new LimitReached();
+        if (nodes.stream().allMatch(Element.class::isInstance)) {
+            Elements dom = new Elements();
+            for (Object node : nodes) dom.add((Element) node);
+            return elements(context, scope, dom);
+        }
+        Limits limits = limits(context);
+        limits.nodes += nodes.size();
+        limits.check();
+        JsonParser parser = new JsonParser(context, scope);
+        Object[] values = new Object[nodes.size()];
+        for (int i = 0; i < nodes.size(); i++) {
+            Object node = nodes.get(i);
+            if (node instanceof Element) {
+                values[i] = element(context, scope, (Element) node);
+            } else if (node instanceof JSONObject || node instanceof JSONArray) {
+                String json = boundedInput(node.toString());
+                limits.characters += json.length();
+                limits.check();
+                try {
+                    values[i] = parser.parseValue(json);
+                } catch (JsonParser.ParseException invalid) {
+                    throw Context.reportRuntimeError("来源脚本选中了无效的 JSON 数据");
+                }
+            } else if (node == null || node == JSONObject.NULL || node instanceof Number || node instanceof Boolean) {
+                values[i] = node == JSONObject.NULL ? null : node;
+            } else {
+                values[i] = boundedInput(node.toString());
+            }
+        }
+        return newList(context, scope, values);
+    }
+
+    private static String boundedInput(String value) {
+        if (value.length() > MAX_INPUT) throw new LimitReached();
+        return value;
+    }
+
+    private static String atob(String value) {
+        try {
+            return new String(Base64.getMimeDecoder().decode(boundedInput(value)), StandardCharsets.ISO_8859_1);
+        } catch (IllegalArgumentException invalid) {
+            return "";
+        }
+    }
+
+    private static String simplifyChinese(String text) {
+        if (text.codePoints().noneMatch(cp -> Character.UnicodeScript.of(cp) == Character.UnicodeScript.HAN)) return text;
+        try {
+            return TraditionalChinese.convert(text);
+        } catch (LinkageError | RuntimeException unavailable) {
+            // The desktop engine and Android releases before API 29 have no platform transliterator.
+            return text;
+        }
+    }
+
+    @android.annotation.TargetApi(29)
+    private static final class TraditionalChinese {
+        private static final ThreadLocal<android.icu.text.Transliterator> CONVERTER = ThreadLocal.withInitial(() ->
+                android.icu.text.Transliterator.getInstance("Traditional-Simplified"));
+
+        static String convert(String text) { return CONVERTER.get().transliterate(text); }
     }
 
     private static Scriptable responseView(Context context, Scriptable scope, ReaderSources.Response response,
@@ -553,6 +712,13 @@ final class YiciyuanScript {
         if (selected.size() > MAX_ELEMENTS) throw new LimitReached();
         Object[] values = new Object[selected.size()];
         for (int i = 0; i < values.length; i++) values[i] = element(context, scope, selected.get(i));
+        NativeArray list = newList(context, scope, values);
+        function(scope, list, "text", args -> selected.text());
+        function(scope, list, "attr", args -> selected.attr(argument(args, 0)));
+        return list;
+    }
+
+    private static NativeArray newList(Context context, Scriptable scope, Object[] values) {
         NativeArray list = (NativeArray) context.newArray(scope, values);
         function(scope, list, "toArray", args -> list);
         function(scope, list, "size", args -> values.length);
@@ -562,8 +728,6 @@ final class YiciyuanScript {
             int index = args.length == 0 ? -1 : (int) Context.toNumber(args[0]);
             return index < 0 || index >= values.length ? null : values[index];
         });
-        function(scope, list, "text", args -> selected.text());
-        function(scope, list, "attr", args -> selected.attr(argument(args, 0)));
         return list;
     }
 
@@ -582,6 +746,8 @@ final class YiciyuanScript {
     private interface Operation { Object run(Object[] args) throws IOException; }
 
     interface FieldLookup { String read(String rule) throws IOException; }
+
+    interface LocalSelection { List<Object> read(String rule, String contentOverride, boolean nodes) throws IOException; }
 
     private interface HttpRequest { ReaderSources.Response run() throws IOException; }
 

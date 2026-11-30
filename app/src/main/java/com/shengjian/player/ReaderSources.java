@@ -59,6 +59,7 @@ final class ReaderSources {
     static final int NOVEL = 0;
     static final int COMIC = 2;
     private static final int SEARCH_ENGINE_REVISION = 5;
+    private static final int COMIC_ENGINE_REVISION = 6;
     private static final int SOURCE_LIMIT = 12 * 1024 * 1024;
     private static final int AGGREGATION_FEED_LIMIT = 24 * 1024 * 1024;
     private static final int CATALOG_LIMIT = 32 * 1024 * 1024;
@@ -168,12 +169,13 @@ final class ReaderSources {
             exploreUrl = this.definition.optBoolean("enabledExplore", true)
                     ? text(this.definition, "exploreUrl") : "";
             requestHeaders = parseHeaders(this.definition.opt("header"));
-            int revision = java.util.Objects.hash(SEARCH_ENGINE_REVISION, searchUrl, requestHeaders,
+            int engineRevision = kind == COMIC ? COMIC_ENGINE_REVISION : SEARCH_ENGINE_REVISION;
+            int revision = java.util.Objects.hash(engineRevision, searchUrl, requestHeaders,
                     this.definition.optString("ruleSearch"), this.definition.optString("jsLib"),
                     this.definition.optString("bookSourceComment"), this.definition.optString("sourceVariable"));
             searchRevision = ppcatModern() ? java.util.Objects.hash(revision, this.definition.optString("_ppcatRule"))
                     : revision;
-            diagnosticRevision = java.util.Objects.hash(SEARCH_ENGINE_REVISION, this.definition.toString());
+            diagnosticRevision = java.util.Objects.hash(engineRevision, this.definition.toString());
         }
 
         Map<String, String> headers() {

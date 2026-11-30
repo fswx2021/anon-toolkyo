@@ -90,6 +90,8 @@ public final class ReaderVerification {
             ReaderDomVerification.verifySessions(working.resolve("source-sessions.json"));
             ReaderUrlVerification.verify(working.resolve("request-rules.json"));
             ReaderYiciyuanVerification.verify(working.resolve("manga-legacy-rules.json"));
+            LegacyMangaPageScriptVerification.verify();
+            verifyMangaResponseTemplates(working.resolve("manga-response-templates.json"));
             verifyPpcat(working.resolve("ppcat-rules.json"));
             verifyBundledMangaFallback(working.resolve("bundled-manga.json"));
             verifyAggregation(working.resolve("aggregated.json"));
@@ -118,6 +120,72 @@ public final class ReaderVerification {
             try (var files = Files.walk(working)) {
                 for (Path path : files.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
             }
+        }
+    }
+
+    private static void verifyMangaResponseTemplates(Path catalog) throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/detail", exchange -> reply(exchange, "<div data-mid='42'></div>", "text/html"));
+        server.createContext("/catalog/42", exchange -> {
+            boolean second = "p=2".equals(exchange.getRequestURI().getRawQuery());
+            reply(exchange, second ? "{\"page\":2,\"items\":[{\"hid\":2,\"name\":\"第二话\"}]}"
+                    : "{\"page\":1,\"items\":[{\"hid\":1,\"name\":\"第一话\"}]}", "application/json");
+        });
+        server.createContext("/episode/", exchange -> reply(exchange, "<img data-src='/page.png'>", "text/html"));
+        server.createContext("/legacy", exchange -> reply(exchange,
+                "<span class='order'>倒序</span><ul class='episodes'>"
+                        + "<li><a href='/episode/2'>第二话</a></li><li><a href='/episode/1'>第一话</a></li></ul>", "text/html"));
+        server.createContext("/challenge", exchange -> reply(exchange,
+                "<title>Just a moment...</title><form id='challenge-form'></form>", "text/html"));
+        server.start();
+        try {
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+            var store = new ReaderSources(catalog.toFile(), ReaderVerification::resource);
+            JSONObject modern = new JSONObject().put("bookSourceName", "目录模板测试源")
+                    .put("bookSourceType", ReaderSources.COMIC).put("bookSourceUrl", base + "/templates")
+                    .put("searchUrl", base + "/detail")
+                    .put("ruleBookInfo", new JSONObject().put("tocUrl", "{{ (function() { "
+                            + "return result.includes(\"data-mid='42'\") ? '/catalog/42' : ''; })() }}"))
+                    .put("ruleToc", new JSONObject().put("chapterList", "$.items[*]")
+                            .put("chapterName", "$.name").put("chapterUrl", base + "/episode/{{$.hid}}")
+                            .put("nextTocUrl", "{{ JSON.parse(result).page === 1 ? '/catalog/42?p=2' : '' }}"))
+                    .put("ruleContent", new JSONObject().put("content", "@css:img"));
+            ReaderSources.Source source = store.importText(modern.toString(), ReaderSources.COMIC).sources.get(0);
+            var work = new ReaderEngine.Book(source, "目录模板", "", "", "", base + "/detail", "");
+            List<ReaderEngine.Chapter> chapters = ReaderEngine.chapters(work);
+            require(chapters.size() == 2 && chapters.get(0).url.equals(base + "/episode/1")
+                    && chapters.get(1).url.equals(base + "/episode/2"), "comic TOC address and pagination templates");
+            require(ReaderEngine.open(chapters.get(0)).images.equals(List.of(base + "/page.png")),
+                    "comic selected chapter is readable");
+
+            JSONObject legacy = new JSONObject().put("bookSourceName", "旧目录顺序测试源")
+                    .put("bookSourceType", "漫画").put("bookSourceUrl", base + "/legacy-source")
+                    .put("ruleSearchUrl", base + "/legacy")
+                    .put("ruleChapterList", "{{ (java.getString('class.order@text', false) === '倒序' ? '-' : '')"
+                            + " + 'class.episodes@tag.li' }}")
+                    .put("ruleChapterName", "tag.a@text").put("ruleContentUrl", "tag.a@href");
+            ReaderSources.Source ordered = store.importText(legacy.toString(), ReaderSources.COMIC).sources.get(0);
+            var legacyBook = new ReaderEngine.Book(ordered, "旧目录", "", "", "", base + "/legacy", "");
+            var orderedChapters = ReaderEngine.chapters(legacyBook);
+            require(orderedChapters.stream().map(chapter -> chapter.title).toList().equals(List.of("第一话", "第二话")),
+                    "computed legacy chapter order and local field lookup");
+
+            var blockedBook = new ReaderEngine.Book(source, "验证页", "", "", "", base + "/detail", base + "/challenge");
+            try {
+                ReaderEngine.chapters(blockedBook);
+                throw new AssertionError("A challenge page must not be treated as an empty directory");
+            } catch (ReaderSources.SiteFailure restriction) {
+                require(restriction.getMessage().contains("访问验证"), "comic directory access challenge classification");
+            }
+            try {
+                ReaderEngine.open(new ReaderEngine.Chapter(blockedBook, "验证页", base + "/challenge"));
+                throw new AssertionError("A challenge page must not be treated as missing chapter images");
+            } catch (ReaderSources.SiteFailure restriction) {
+                require(restriction.getMessage().contains("访问验证"), "comic chapter access challenge classification");
+            }
+            System.out.println("PASS comic TOC templates, dynamic order, chapter links and reading challenge diagnostics");
+        } finally {
+            server.stop(0);
         }
     }
 

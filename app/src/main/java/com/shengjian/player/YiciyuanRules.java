@@ -15,6 +15,11 @@ final class YiciyuanRules {
     private static final String DONGMAN = "https://www.dongmanmanhua.cn";
     private static final String HONKAI = "https://comic.bh3.com";
     private static final String ZAIMANHUA = "https://v4api.zaimanhua.com";
+    private static final String KUAIKAN = "https://m.kuaikanmanhua.com";
+    private static final String KUAIKAN_SEARCH = "/search/mini/topic/title_and_author?page={{page}}&size=24&q={{key}}";
+    private static final String TENCENT_MOBILE = "https://m.ac.qq.com";
+    private static final String BAOZI_AMP = "https://cn.webmota.com";
+    private static final String KUAIKAN_CHAPTERS = "<js>java.readNuxt()</js>\n$.data[*].comicList[*]";
     private static final String HEADER_MARKER = "@header:";
     private static final Pattern ATTRIBUTE_NAME = Pattern.compile("[A-Za-z][A-Za-z0-9_-]*");
     private static final Pattern ENCRYPTED = Pattern.compile("^[-+]?\\s*:_[A-Z]\\d{3}_", Pattern.CASE_INSENSITIVE);
@@ -160,6 +165,7 @@ final class YiciyuanRules {
     }
 
     static JSONObject withPublicCompatibility(JSONObject source) {
+        source = withPublicMobileRules(source);
         if (!source.optBoolean("_yiciyuan")) return source;
         JSONObject search = source.optJSONObject("ruleSearch");
         String host = field(source, "bookSourceUrl");
@@ -215,6 +221,59 @@ final class YiciyuanRules {
             compatible.put("ruleToc", publicToc);
             compatible.put("ruleContent", new JSONObject().put("content", images));
             compatible.put("imageHeaders", new JSONObject().put("Referer", "thisPage"));
+            return compatible;
+        } catch (JSONException invalid) {
+            return source;
+        }
+    }
+
+    private static JSONObject withPublicMobileRules(JSONObject source) {
+        if (source.optInt("bookSourceType", -1) != ReaderSources.COMIC) return source;
+        JSONObject toc = source.optJSONObject("ruleToc");
+        JSONObject content = source.optJSONObject("ruleContent");
+        if (toc == null || content == null) return source;
+        String address = field(source, "bookSourceUrl");
+        String name = field(source, "bookSourceName");
+        String searchUrl = field(source, "searchUrl");
+        String chapters = field(toc, "chapterList");
+        String chapterName = field(toc, "chapterName");
+        boolean kuaikan = (KUAIKAN + "/").equals(address) && "🎨快看漫画".equals(name)
+                && KUAIKAN_SEARCH.equals(searchUrl) && chapters.contains("java.setContent(cache.get('kkmh'))");
+        boolean kuaikanMobile = "http://m.kuaikanmanhua.com".equals(address) && "快看漫画M".equals(name)
+                && (address + KUAIKAN_SEARCH).equals(searchUrl) && chapters.contains("__NUXT__")
+                && "class.ComicPics@img@html".equals(field(content, "content"));
+        boolean tencent = (TENCENT_MOBILE + "#♤yc").equals(address) && "㊣✐ 腾讯漫画  #一程".equals(name)
+                && "/search/result?word={{key}}".equals(searchUrl)
+                && "@css:.chapter-wrap-list.normal>li".equals(chapters)
+                && chapterName.startsWith("tag.a@class&&tag.a@text@js:result.replace(/chapter-link/g,");
+        boolean baozi = BAOZI_AMP.equals(address) && "包子漫画5".equals(name) && "/search?q={{key}}".equals(searchUrl)
+                && chapters.contains("java.getElements(\"id.chapter-items@class.comics-chapters@a")
+                && chapters.contains("id.chapters_other_list@class.comics-chapters@a");
+        if (!kuaikan && !kuaikanMobile && !tencent && !baozi) return source;
+        try {
+            JSONObject compatible = new JSONObject(source.toString());
+            JSONObject chapterRules = compatible.getJSONObject("ruleToc");
+            if (tencent) {
+                chapterRules.put("chapterName", "@css:.comic-title@text||tag.a@text||tag.a@title");
+            } else if (baozi) {
+                chapterRules.put("chapterList", "@css:#chapter-items a.comics-chapters__item[href],"
+                                + "#chapters_other_list a.comics-chapters__item[href]"
+                                + "||@css:.comics-chapters a.comics-chapters__item[href]"
+                                + "||@css:.supporting-text span:last-child a[href]")
+                        .put("chapterName", "text").put("chapterUrl", "href");
+            } else {
+                compatible.put("searchUrl", KUAIKAN + KUAIKAN_SEARCH);
+                compatible.getJSONObject("ruleSearch")
+                        .put("bookUrl", "$.id||$.topic_id\n@js:\"/mobile/\"+result+\"/list/\"");
+                compatible.put("ruleBookInfo", new JSONObject()
+                        .put("name", "@css:.base-info .title@text")
+                        .put("author", "@css:.base-info .authors>div@text")
+                        .put("intro", "@css:meta[name=description]@content"));
+                chapterRules.put("chapterList", KUAIKAN_CHAPTERS)
+                        .put("chapterUrl", "$.id\n@js:\"/mobile/comics/\"+result+\"/\"");
+                compatible.getJSONObject("ruleContent")
+                        .put("content", "@css:.ComicPics img[data-src]@data-src||@css:.ComicPics img[src]@src");
+            }
             return compatible;
         } catch (JSONException invalid) {
             return source;

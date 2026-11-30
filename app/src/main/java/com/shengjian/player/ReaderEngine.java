@@ -137,6 +137,7 @@ final class ReaderEngine {
         final String raw;
         final Object root;
         final boolean yiciyuan;
+        final boolean comic;
         private final YiciyuanScript.LegadoScope scripting;
         private final YiciyuanScript.MangaVariables mangaVariables;
         private final YiciyuanScript.PpcatContext ppcat;
@@ -148,20 +149,24 @@ final class ReaderEngine {
             url = response.url;
             raw = response.body;
             yiciyuan = yiciyuan(source);
+            comic = source.kind == ReaderSources.COMIC;
             this.scripting = scripting;
             this.ppcat = ppcat;
             mangaVariables = yiciyuan ? new YiciyuanScript.MangaVariables() : null;
-            String body = response.body.trim();
+            root = parseResponse(response.body, url);
+        }
+
+        private static Object parseResponse(String content, String url) throws IOException {
+            String body = content.trim();
             if (body.startsWith("\ufeff")) body = body.substring(1).trim();
             if (body.startsWith("{") || body.startsWith("[")) {
                 try {
-                    root = new JSONTokener(body).nextValue();
+                    return new JSONTokener(body).nextValue();
                 } catch (JSONException malformed) {
                     throw new IOException("来源返回了无法读取的 JSON", malformed);
                 }
-            } else {
-                root = Jsoup.parse(body, url);
             }
+            return Jsoup.parse(body, url);
         }
 
         void beginRuleRow() {
@@ -175,11 +180,13 @@ final class ReaderEngine {
             long started = System.nanoTime();
             long networkBefore = scripting == null ? 0 : scripting.networkTime();
             try {
-                if (yiciyuan) return YiciyuanScript.evaluateYiciyuan(rule, input, url, mangaVariables);
                 if (ppcat != null) return YiciyuanScript.evaluatePpcat(rule, input, url, null, 0, ppcat);
+                YiciyuanScript.PageAccess page = comic ? new YiciyuanScript.PageAccess(raw,
+                        (selector, content, nodes) -> scriptSelection(this, ruleRoot, selector, content, nodes)) : null;
+                if (yiciyuan) return YiciyuanScript.evaluateYiciyuan(rule, input, url, mangaVariables, page);
                 return scripting == null ? YiciyuanScript.evaluate(rule, input, url)
                         : YiciyuanScript.evaluateLegado(rule, input, url, scripting,
-                                selector -> scriptField(this, ruleRoot, selector));
+                                selector -> scriptField(this, ruleRoot, selector), page);
             } finally {
                 long networkElapsed = scripting == null ? 0 : scripting.networkTime() - networkBefore;
                 scriptTime += System.nanoTime() - started - networkElapsed;
@@ -300,6 +307,11 @@ final class ReaderEngine {
         boolean reverse = !data.yiciyuan && list.startsWith("-");
         if (reverse || !data.yiciyuan && list.startsWith("+")) list = list.substring(1).trim();
         String titleRule = field(rules, "name", "title");
+        if (data.yiciyuan) {
+            boolean oldBilibiliList = PpcatRules.isOldBilibiliList(list);
+            if (oldBilibiliList) list = "$.data.list[0:]||$.data[0:]";
+            titleRule = PpcatRules.legacySearchTitle(titleRule, oldBilibiliList);
+        }
         String urlRule = field(rules, "bookUrl", "url");
         String authorRule = field(rules, "author");
         String summaryRule = field(rules, "intro", "summary");
@@ -376,6 +388,16 @@ final class ReaderEngine {
     }
 
     private static void checkSearchResponse(Data data) throws ReaderSources.SiteFailure {
+        checkPageResponse(data, "搜索");
+    }
+
+    private static void checkReadingResponse(Data data, String action) throws ReaderSources.SiteFailure {
+        if (!data.comic) return;
+        checkPageResponse(data, action);
+        checkEmptySearchResponse(data.root);
+    }
+
+    private static void checkPageResponse(Data data, String action) throws ReaderSources.SiteFailure {
         if (!(data.root instanceof Document)) return;
         Document document = (Document) data.root;
         String title = document.title().trim().toLowerCase(Locale.ROOT);
@@ -384,7 +406,7 @@ final class ReaderEngine {
             throw new ReaderSources.SiteFailure("来源站点返回了错误页面");
         }
         if (title.startsWith("需要登录 - ")) {
-            throw new ReaderSources.SiteFailure("来源站点要求登录后搜索");
+            throw new ReaderSources.SiteFailure("来源站点要求登录后" + action);
         }
         if (title.equals("just a moment...") || title.startsWith("attention required! | cloudflare")
                 || document.selectFirst("form#challenge-form, script[src*='/cdn-cgi/challenge-platform/']") != null
@@ -436,13 +458,14 @@ final class ReaderEngine {
         JSONObject rules = section(book.source, "ruleBookInfo");
         if (rules.length() == 0) return book;
         Data data = download(book.source, book.source.url, book.url, "", 1);
+        checkReadingResponse(data, "查看作品");
         Object root = infoRoot(data, rules);
         return new Book(book.source,
                 or(first(data, root, field(rules, "name", "title")), book.title),
                 or(first(data, root, field(rules, "author")), book.author),
                 or(first(data, root, field(rules, "intro", "summary")), book.summary),
                 or(sourceLink(data, first(data, root, field(rules, "coverUrl", "cover"))), book.cover),
-                book.url, or(sourceLink(data, first(data, root, field(rules, "tocUrl"))), book.tocUrl));
+                book.url, or(firstLink(data, root, field(rules, "tocUrl")), book.tocUrl));
     }
 
     private static Object infoRoot(Data data, JSONObject rules) throws IOException {
@@ -469,9 +492,11 @@ final class ReaderEngine {
         if (reverse || listRule.startsWith("+")) listRule = listRule.substring(1).trim();
         String tocUrl = book.tocUrl;
         Data data = null;
-        if (!field(info, "tocUrl").isEmpty() && tocUrl.isEmpty()) {
+        String tocAddressRule = field(info, "tocUrl");
+        if (!tocAddressRule.isEmpty() && tocUrl.isEmpty()) {
             data = download(source, source.url, book.url, "", 1);
-            tocUrl = sourceLink(data, first(data, infoRoot(data, info), field(info, "tocUrl")));
+            checkReadingResponse(data, "查看目录");
+            tocUrl = firstLink(data, infoRoot(data, info), tocAddressRule);
             if (!tocUrl.isEmpty() && !plainUrl(tocUrl).equals(data.url)) data = null;
         }
         if (tocUrl.isEmpty()) tocUrl = book.url;
@@ -481,10 +506,21 @@ final class ReaderEngine {
         String nextRule = field(toc, "nextTocUrl");
         String childrenRule = field(toc, "chapterChildList");
         for (int page = 1; page <= MAX_TOC_PAGES && !tocUrl.isEmpty(); page++) {
-            if (data == null) data = download(source, source.url, tocUrl, "", page);
+            if (data == null) {
+                data = download(source, source.url, tocUrl, "", page);
+                checkReadingResponse(data, "查看目录");
+            }
             if (!visited.add(data.url)) break;
             Object root = ppcatRoot(data, toc);
-            for (Object group : selectRows(data, root, listRule)) {
+            String pageList = listRule;
+            if (data.comic && computedResponseTemplate(listRule)) {
+                pageList = evaluateResponseTemplate(data, root, listRule);
+                if (pageList.startsWith("-") || pageList.startsWith("+")) {
+                    if (page == 1) reverse = pageList.startsWith("-");
+                    pageList = pageList.substring(1).trim();
+                }
+            }
+            for (Object group : selectRows(data, root, pageList)) {
                 List<Object> rows = childrenRule.isEmpty()
                         ? Collections.singletonList(group) : selectRows(data, group, childrenRule);
                 for (Object row : rows) {
@@ -493,7 +529,7 @@ final class ReaderEngine {
                     if (title.isEmpty() && data.yiciyuan) {
                         title = first(data, row, row instanceof JSONObject ? "$.name|$.title|$.text" : "text");
                     }
-                    String chapterUrl = sourceLink(data, first(data, row, field(toc, "chapterUrl", "url")));
+                    String chapterUrl = firstLink(data, row, field(toc, "chapterUrl", "url"));
                     if (!title.isEmpty() && !chapterUrl.isEmpty()) {
                         found.putIfAbsent(chapterUrl, new Chapter(book, title, chapterUrl));
                     }
@@ -530,6 +566,7 @@ final class ReaderEngine {
         StringBuilder text = new StringBuilder();
         for (int page = 1; page <= MAX_CONTENT_PAGES && !url.isEmpty(); page++) {
             Data data = download(source, source.url, url, "", page);
+            checkReadingResponse(data, "阅读章节");
             if (!visited.add(data.url)) break;
             if (firstUrl.isEmpty()) firstUrl = data.url;
             Object root = ppcatRoot(data, rules);
@@ -577,10 +614,10 @@ final class ReaderEngine {
                 if (!(address instanceof String) || ((String) address).length() > 65_536) {
                     throw new IOException("源的地址脚本没有返回有效的请求地址");
                 }
-                rawUrl = normalizeHeaders(((String) address).trim(), base);
+                rawUrl = normalizeLegacyRequest(((String) address).trim(), base);
             } else {
                 rejectScript(declaration);
-                rawUrl = normalizeHeaders(declaration.trim(), base);
+                rawUrl = normalizeLegacyRequest(declaration.trim(), base);
             }
         } else {
             rawUrl = scriptAddress(declaration.trim(), scripting);
@@ -642,13 +679,16 @@ final class ReaderEngine {
 
         Map<String, String> headers = source.headers();
         boolean crossOrigin = !sameOrigin(source.url, url);
+        boolean legacyJsonPost = yiciyuan && options.optBoolean("_ppcatJson", false);
         if (crossOrigin && (!configuredEntry || computedMangaAddress || (scripting != null && scripting.calls > 0))) {
             headers.keySet().removeIf(ReaderEngine::credentialHeader);
         }
         JSONObject extraHeaders = object(options, "headers");
         for (java.util.Iterator<String> keys = extraHeaders.keys(); keys.hasNext(); ) {
             String name = keys.next();
-            if (computedMangaAddress && crossOrigin && credentialHeader(name)) continue;
+            if (crossOrigin && (computedMangaAddress || legacyJsonPost && !configuredEntry) && credentialHeader(name)) {
+                continue;
+            }
             String value = extraHeaders.optString(name, "");
             headers.put(name, computedMangaAddress ? value : expand(value, query, query, base, page, yiciyuan, scripting));
         }
@@ -658,15 +698,21 @@ final class ReaderEngine {
         }
         Object body = options.opt("body");
         boolean jsonBody = body instanceof JSONObject || body instanceof JSONArray
-                || (source.ppcatModern() && options.optBoolean("_ppcatJson", false));
+                || legacyJsonPost || (source.ppcatModern() && options.optBoolean("_ppcatJson", false));
         String postBody = null;
         if (legacyBody != null) {
             postBody = computedMangaAddress ? legacyBody : expand(legacyBody, keyword, query, base, page, true, null);
         } else if (method.equals("POST")) {
             String encoded = jsonBody ? jsonStringFragment(query) : keyword;
             String declaredBody = field(options, "body");
-            postBody = computedMangaAddress ? declaredBody
-                    : expand(declaredBody, encoded, query, base, page, yiciyuan, scripting);
+            if (computedMangaAddress) {
+                postBody = declaredBody;
+            } else if (yiciyuan && jsonBody) {
+                // A JSON object's braces and commas are data, not legacy page alternatives.
+                postBody = expandLegacy(declaredBody, encoded, encoded, base, page);
+            } else {
+                postBody = expand(declaredBody, encoded, query, base, page, yiciyuan, scripting);
+            }
             if (jsonBody && headers.keySet().stream().noneMatch("Content-Type"::equalsIgnoreCase)) {
                 headers.put("Content-Type", "application/json; charset=UTF-8");
             }
@@ -936,7 +982,11 @@ final class ReaderEngine {
         if (!yiciyuan) {
             return expandLegado(declaration, keyword, query, base, page, scripting);
         }
-        declaration = expandPageOptions(declaration, page);
+        return expandLegacy(expandPageOptions(declaration, page), keyword, query, base, page);
+    }
+
+    private static String expandLegacy(String declaration, String keyword, String query, String base, int page)
+            throws IOException {
         Matcher matcher = YICYUAN_TEMPLATE.matcher(declaration);
         StringBuffer expanded = new StringBuffer();
         while (matcher.find()) {
@@ -1113,12 +1163,41 @@ final class ReaderEngine {
             throws IOException {
         if (rule.isEmpty()) return "";
         String stopUrl = plainUrl(stopAt);
-        for (Object item : select(data, root, rule)) {
+        for (Object item : linkFields(data, root, rule)) {
             String next = sourceLink(data, scalar(item));
             String plain = plainUrl(next);
             if (!next.isEmpty() && !plain.equals(stopUrl) && !visited.contains(plain)) return next;
         }
         return "";
+    }
+
+    private static List<Object> linkFields(Data data, Object root, String rule) throws IOException {
+        if (data.comic && computedResponseTemplate(rule)) {
+            return Collections.singletonList(evaluateResponseTemplate(data, root, rule));
+        }
+        return select(data, root, rule);
+    }
+
+    private static String firstLink(Data data, Object root, String rule) throws IOException {
+        return sourceLink(data, firstValue(linkFields(data, root, rule)));
+    }
+
+    private static boolean computedResponseTemplate(String rule) {
+        if (!rule.startsWith("{{") || !rule.endsWith("}}") || templateEnd(rule, 2) != rule.length() - 2) return false;
+        String expression = rule.substring(2, rule.length() - 2).trim();
+        return expression.startsWith("(") || expression.startsWith("JSON.") || expression.startsWith("java.")
+                || expression.startsWith("result.") || expression.startsWith("result[")
+                || expression.startsWith("\"") || expression.startsWith("'") || expression.startsWith("`");
+    }
+
+    private static String evaluateResponseTemplate(Data data, Object root, String rule) throws IOException {
+        String expression = rule.substring(2, rule.length() - 2).trim();
+        Object result = data.runScript("@js:" + expression, scriptInput(data, root), root);
+        if (result == null || result == JSONObject.NULL) return "";
+        if (!(result instanceof String value) || value.length() > 65_536) {
+            throw new ReaderSources.RuleFailure("来源目录模板未返回有效文本");
+        }
+        return value.trim();
     }
 
     private static String plainUrl(String value) {
@@ -1160,7 +1239,13 @@ final class ReaderEngine {
     }
 
     private static String sourceLink(Data data, String reference) throws IOException {
-        return link(data.url, data.ppcat == null ? reference : PpcatRules.request(reference));
+        return link(data.url, data.ppcat != null || data.yiciyuan && PpcatRules.hasJsonPostModifier(reference)
+                ? PpcatRules.request(reference) : reference);
+    }
+
+    private static String normalizeLegacyRequest(String declaration, String base) throws IOException {
+        return PpcatRules.hasJsonPostModifier(declaration)
+                ? PpcatRules.request(declaration) : normalizeHeaders(declaration, base);
     }
 
     private static String normalizeHeaders(String declaration, String base) throws IOException {
@@ -1537,14 +1622,23 @@ final class ReaderEngine {
     }
 
     private static String scriptField(Data data, Object root, String rule) throws IOException {
+        return firstValue(scriptSelection(data, root, rule, null, false));
+    }
+
+    private static List<Object> scriptSelection(Data data, Object root, String rule, String content, boolean nodes)
+            throws IOException {
         String cleaned = rule.trim();
-        if (cleaned.isEmpty()) return "";
+        if (cleaned.isEmpty()) return Collections.emptyList();
         String lower = cleaned.toLowerCase(Locale.ROOT);
         if (cleaned.length() > 4096 || scriptOffset(lower) >= 0 || cleaned.contains("{{")
                 || topLevelOffset(lower, "@put:") >= 0) {
             throw new IOException("脚本字段读取只接受静态提取规则");
         }
-        return firstValue(selectStatic(data, root, cleaned, false));
+        if (content != null) {
+            if (content.length() > MAX_PROSE_CHARS) throw new IOException("来源脚本的本地数据过长");
+            root = Data.parseResponse(content, data.url);
+        }
+        return selectStatic(data, root, cleaned, nodes);
     }
 
     private static List<Object> selectStatic(Data data, Object root, String rule, boolean nodeList) throws IOException {

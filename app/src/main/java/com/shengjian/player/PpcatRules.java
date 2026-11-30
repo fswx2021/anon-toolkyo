@@ -15,8 +15,43 @@ final class PpcatRules {
             "ruleBookUrlCode", "ruleBookLines", "ruleChapterGroup", "ruleContentType", "ruleContentWebUrl",
             "ruleSearchInit", "ruleFindInit", "ruleSearchUrlNext", "ruleCommentList"
     };
+    private static final String OLD_TITLE_FILTER =
+            "@js:java.fns.diableList=java.fns.diableList||JSON.parse(java.ajax("
+                    + "'https://gentle.coding.net/p/ppcat/d/ppcat/git/raw/master/disable.json'));"
+                    + "java.fns.diableList.indexOf((result||'').replace(/\\n/g,'').trim())==-1?result:''";
+    private static final String OLD_BILIBILI_LIST = """
+            {{
+            var json=JSON.parse(result);
+            var out='$.data.list.*|$.data.*';
+            if(json.data.list&&json.data.list.length==0){
+            out=undefined;
+            }
+            out
+            }}""";
 
     private PpcatRules() {}
+
+    static String legacySearchTitle(String rule, boolean oldBilibiliList) {
+        // This exact old catalogue-wide post-filter depended on a remote host and a private bridge.
+        // Keep the original title selector without fetching or evaluating the obsolete post-filter.
+        String original = rule.endsWith(OLD_TITLE_FILTER) && rule.length() > OLD_TITLE_FILTER.length()
+                ? rule.substring(0, rule.length() - OLD_TITLE_FILTER.length()).trim() : rule;
+        if (oldBilibiliList && original.equals("$.org_title|$.title@put:{pid:$.id|$.season_id}")) {
+            return "$.org_title|$.title";
+        }
+        return original;
+    }
+
+    static boolean isOldBilibiliList(String rule) {
+        return rule.replace("\r\n", "\n").equals(OLD_BILIBILI_LIST);
+    }
+
+    static boolean hasJsonPostModifier(String declaration) {
+        String lower = declaration.toLowerCase(Locale.ROOT);
+        if (!lower.contains("@postjson")) return false;
+        List<String> parts = ReaderRuleSupport.splitTop(lower, "@");
+        return parts.subList(1, parts.size()).stream().anyMatch(part -> part.trim().equals("postjson"));
+    }
 
     static boolean matches(JSONObject source) {
         if (source.optBoolean("_ppcat")) return true;
